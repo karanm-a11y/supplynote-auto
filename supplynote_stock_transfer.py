@@ -138,33 +138,56 @@ def on_report_page(page: Page, timeout: int) -> bool:
     return False
 
 
-def open_stock_transfer_report(page: Page) -> None:
-    page.goto(REPORT_URL, wait_until="domcontentloaded", timeout=60_000)
-    if on_report_page(page, 15_000):
-        log("Stock Transfer Report khul gaya (direct URL).")
-        return
+def close_popups(page: Page) -> None:
+    """Reports page pe kabhi "OOPS" popup aata hai - uska OK dabao."""
+    ok = first_visible(page.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.I)))
+    if ok:
+        log("Popup aaya, OK dabaya.")
+        ok.click()
+        page.wait_for_timeout(1_000)
 
-    # Jaise aap karte ho: Reports -> search "stock transfer" -> card click
-    log("Reports list se Stock Transfer Report khol raha hu...")
-    if "/reports" not in page.url:
-        page.goto(REPORTS_URL, wait_until="domcontentloaded", timeout=60_000)
+
+def open_stock_transfer_report(page: Page) -> None:
+    # Direct URL pe SupplyNote wapas Reports list pe bhej deta hai,
+    # isliye wahi raasta: Reports -> search "stock transfer" -> card click
+    log("Reports list khol raha hu...")
+    page.goto(REPORTS_URL, wait_until="domcontentloaded", timeout=60_000)
     search = page.locator("input[placeholder='Search Report']").first
-    search.wait_for(state="visible", timeout=30_000)
+    search.wait_for(state="visible", timeout=40_000)
+    page.wait_for_timeout(3_000)  # list load + koi redirect ho to ho jaye
+    close_popups(page)
+    search = page.locator("input[placeholder='Search Report']").first
     search.fill("stock transfer")
-    page.wait_for_timeout(1_500)
-    card = page.get_by_text("Stock Transfer Report", exact=True)
-    if card.count() == 0:
-        card = page.get_by_text(re.compile(r"Stock\s+Transfer\s+Report", re.I))
-    card.first.click()
-    if not on_report_page(page, 30_000):
-        snap(page, "report_page_not_opened")
-        raise RuntimeError("Stock Transfer Report page nahi khula")
-    log(f"Stock Transfer Report khul gaya: {page.url}")
+    page.wait_for_timeout(2_000)
+    card = first_visible(
+        page.get_by_text("Stock Transfer Report", exact=True),
+        page.get_by_text(re.compile(r"^\s*Stock\s+Transfer\s+Report\s*$", re.I)),  # "V2" nahi
+    )
+    if card is None:
+        snap(page, "no_report_card")
+        raise RuntimeError("Reports list me 'Stock Transfer Report' card nahi mila")
+    card.click()
+    log("Card click kiya, report page ka wait...")
+
+    # Page stable hone tak ruko (3 sec tak date box dikhta rahe)
+    for _ in range(30):
+        page.wait_for_timeout(1_000)
+        if "stock-transfer" in page.url and on_report_page(page, 3_000):
+            page.wait_for_timeout(3_000)
+            if "stock-transfer" in page.url and on_report_page(page, 3_000):
+                log(f"Stock Transfer Report khul gaya: {page.url}")
+                return
+    snap(page, "report_page_not_opened")
+    raise RuntimeError(f"Stock Transfer Report page nahi khula, abhi page: {page.url}")
 
 
 # ---------------------------------------------------------------- dates
 def picker_value(page: Page, picker: str) -> str:
-    return page.locator(f"{picker} input.md-datepicker-input").first.input_value()
+    try:
+        return page.locator(f"{picker} input.md-datepicker-input").first.input_value(timeout=5_000)
+    except PWTimeout:
+        snap(page, "date_box_gone")
+        raise RuntimeError(f"Date box gayab ho gaya, abhi page: {page.url}")
 
 
 def same_date(text: str, d: date) -> bool:
@@ -214,45 +237,51 @@ def set_dates(page: Page, d: date) -> None:
 
 
 # ---------------------------------------------------------------- show + export
-def show_and_export(page: Page, d: date) -> Path | None:
-    page.locator(SHOW_BTN).first.click()
-    log("Show Report click kiya, data ka wait...")
+EXPORT_BTN = 'button[ng-click="vm.createCsv()"]'
 
-    export = page.get_by_role("button", name=re.compile("export", re.I))
+
+def show_and_export(page: Page, d: date) -> Path | None:
+    close_popups(page)
+    try:
+        # Show Report -> server se /api/reports/stock-transfer ka jawab aane tak ruko
+        with page.expect_response(
+            lambda r: "/api/reports/stock-transfer" in r.url and r.request.method == "POST",
+            timeout=180_000,
+        ) as resp_info:
+            page.locator(SHOW_BTN).first.click()
+            log("Show Report click kiya, data ka wait (20-30 sec lagta hai)...")
+        log(f"Server ne data bheja (status {resp_info.value.status})")
+    except PWTimeout:
+        snap(page, "show_report_no_response")
+        raise RuntimeError("3 min me SupplyNote se report ka data nahi aaya")
+    page.wait_for_timeout(3_000)  # table render hone do
+
+    export = page.locator(EXPORT_BTN)
     no_rec = page.get_by_text("No Records Found", exact=False)
-    for _ in range(90):  # max ~90 sec
+    for i in range(60):
         if first_visible(export):
             break
-        if first_visible(no_rec):
+        if i > 3 and first_visible(no_rec):
             log(f"{d}: No Records Found - download karne ko kuch nahi hai.")
             return None
         page.wait_for_timeout(1_000)
-    btn = first_visible(export, page.get_by_text(re.compile(r"export", re.I)))
+    btn = first_visible(export)
     if btn is None:
         snap(page, "no_export_button")
-        raise RuntimeError("Report aaya par Export button nahi mila")
+        raise RuntimeError("Data aaya par Export CSV button nahi dikha")
+    log("Report aa gayi, Export CSV dabaya (file banne me ~30 sec)...")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / f"stock_transfer_report_{d:%Y-%m-%d}.csv"
-    btn_text = (btn.inner_text() or "").lower()
-    log(f"Export button: {btn_text.strip()!r}")
     try:
-        with page.expect_download(timeout=120_000) as dl_info:
+        with page.expect_download(timeout=240_000) as dl_info:
             btn.click()
-            if "csv" not in btn_text:  # Export ek menu kholta hai -> "CSV" option
-                page.wait_for_timeout(1_000)
-                opt = first_visible(
-                    page.get_by_role("menuitem", name=re.compile("csv", re.I)),
-                    page.get_by_role("button", name=re.compile("csv", re.I)),
-                    page.get_by_text(re.compile(r"csv", re.I)),
-                )
-                if opt:
-                    opt.click()
     except PWTimeout:
         snap(page, "export_no_download")
-        raise RuntimeError("Export click kiya par file download nahi hui")
-    dl_info.value.save_as(out)
-    log(f"Download ho gaya: {out} ({out.stat().st_size} bytes)")
+        raise RuntimeError("Export CSV dabaya par 4 min me file download nahi hui")
+    dl = dl_info.value
+    dl.save_as(out)
+    log(f"Download ho gaya: {out} ({out.stat().st_size} bytes, SupplyNote naam: {dl.suggested_filename})")
     return out
 
 
