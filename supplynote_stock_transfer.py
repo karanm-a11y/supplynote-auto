@@ -66,33 +66,19 @@ def first_visible(*locators):
     return None
 
 
-def login(page: Page, username: str, password: str) -> None:
-    log("Report page khol raha hu...")
-    page.goto(REPORT_URL, wait_until="domcontentloaded", timeout=60_000)
-    page.wait_for_timeout(5_000)  # React app ko load hone do
-    log(f"Page: {page.url} | title: {page.title()!r}")
-
-    if page.locator("input[type='password']").count() == 0 and "/signin" not in page.url \
-            and page.locator('md-datepicker').count():
-        log("Pehle se logged in.")
-        return
-
-    # SupplyNote login page: "Username" + "Password" + "Log In"
-    pw = page.locator("input[type='password']").first
+def page_ready(page: Page) -> bool:
+    """Angular page sach me load hua? (login ke bina sirf {{vm...}} wala dhancha dikhta hai)"""
     try:
-        pw.wait_for(state="visible", timeout=25_000)
-    except PWTimeout:
-        log("Password box nahi mila, homepage se Login try kar raha hu...")
-        snap(page, "step1_no_login_form")
-        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60_000)
-        page.wait_for_timeout(4_000)
-        link = first_visible(
-            page.get_by_role("link", name=re.compile(r"log\s*in|sign\s*in", re.I)),
-            page.get_by_role("button", name=re.compile(r"log\s*in|sign\s*in", re.I)),
-        )
-        if link:
-            link.click()
-        pw.wait_for(state="visible", timeout=30_000)
+        return "{{vm." not in page.inner_text("body")
+    except Exception:
+        return False
+
+
+def login(page: Page, username: str, password: str) -> None:
+    log("Login page khol raha hu...")
+    page.goto(f"{BASE_URL}/signin", wait_until="domcontentloaded", timeout=60_000)
+    pw = page.locator("input[type='password']").first
+    pw.wait_for(state="visible", timeout=40_000)
     log(f"Login form mila: {page.url}")
 
     log("Login kar raha hu...")
@@ -143,9 +129,13 @@ SHOW_BTN = 'button[ng-click="vm.stockTransferReports()"]'
 def on_report_page(page: Page, timeout: int) -> bool:
     try:
         page.locator(FROM_PICKER).first.wait_for(state="visible", timeout=timeout)
-        return True
     except PWTimeout:
         return False
+    for _ in range(10):
+        if page_ready(page):
+            return True
+        page.wait_for_timeout(1_000)
+    return False
 
 
 def open_stock_transfer_report(page: Page) -> None:
