@@ -2,7 +2,7 @@ name: SupplyNote Stock Transfer Report
 
 on:
   schedule:
-    - cron: "25 1 * * *"
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       report_date:
