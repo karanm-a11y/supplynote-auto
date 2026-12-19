@@ -1,0 +1,54 @@
+name: SupplyNote Stock Transfer Report
+
+on:
+  schedule:
+    - cron: "25 1 * * *"
+  workflow_dispatch:
+    inputs:
+      report_date:
+        description: "Date YYYY-MM-DD (khali chhodo = kal)"
+        required: false
+        default: ""
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Download Stock Transfer Report
+        env:
+          SUPPLYNOTE_EMAIL: ${{ secrets.SUPPLYNOTE_EMAIL }}
+          SUPPLYNOTE_PASSWORD: ${{ secrets.SUPPLYNOTE_PASSWORD }}
+          REPORT_DATE: ${{ github.event.inputs.report_date }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: python supplynote_stock_transfer.py
+
+      - name: Upload CSV
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-transfer-report-${{ github.run_number }}
+          path: downloads/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload debug screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-${{ github.run_number }}
+          path: debug/
+          retention-days: 7
