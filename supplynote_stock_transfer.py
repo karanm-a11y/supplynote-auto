@@ -1,5 +1,7 @@
 """
 SupplyNote -> Reports -> Stock Transfer Report -> kal ki date -> Show Report -> Export CSV
+Phir: Stock Transfer Excel ki "Order Date" ki sabse purani date -> kal tak
+      Item Wise Purchases Report (9 din se zyada ho to 2 hisson me) -> sab mail.
 
 Env variables:
   SUPPLYNOTE_EMAIL     (zaroori)  login email / username
@@ -306,8 +308,210 @@ def show_and_export(page: Page, d: date) -> Path | None:
     return out
 
 
-# ---------------------------------------------------------------- optional email
-def email_file(path: Path, d: date) -> None:
+# ---------------------------------------------------------------- order date
+MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def parse_any_date(v) -> date | None:
+    if v is None or v == "":
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, (int, float)) and 20000 < v < 80000:  # Excel serial number
+        return date(1899, 12, 30) + timedelta(days=int(v))
+    t = str(v).strip()
+    m = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        return date(int(m[1]), int(m[2]), int(m[3]))
+    m = re.search(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})", t)  # SupplyNote: DD/MM/YYYY
+    if m:
+        dd, mm, yy = int(m[1]), int(m[2]), int(m[3])
+        if mm > 12:  # galti se MM/DD ho to
+            dd, mm = mm, dd
+        return date(yy, mm, dd)
+    m = re.search(r"([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})", t)  # Dec 18, 2026
+    if m and m[1].lower() in MONTHS:
+        return date(int(m[3]), MONTHS[m[1].lower()], int(m[2]))
+    m = re.search(r"(\d{1,2})[\s-]+([A-Za-z]{3})[a-z]*[\s,-]+(\d{4})", t)  # 18 Dec 2026
+    if m and m[2].lower() in MONTHS:
+        return date(int(m[3]), MONTHS[m[2].lower()], int(m[1]))
+    return None
+
+
+def min_order_date(path: Path) -> date | None:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True, data_only=True)
+    ws = wb.active
+    col = None
+    headers = []
+    dates, bad = [], []
+    for r, row in enumerate(ws.iter_rows(values_only=True)):
+        if col is None:
+            if r > 25:
+                break
+            for c, v in enumerate(row):
+                if isinstance(v, str) and re.fullmatch(r"\s*order\s*date\s*", v, re.I):
+                    col = c
+                    break
+            if col is None and any(row):
+                headers = [str(v) for v in row if v]
+            continue
+        if col < len(row) and row[col] not in (None, ""):
+            dt = parse_any_date(row[col])
+            (dates if dt else bad).append(dt or row[col])
+    wb.close()
+    if col is None:
+        raise RuntimeError(f"Stock Transfer Excel me 'Order Date' column nahi mila. Columns: {headers[:40]}")
+    if bad:
+        log(f"Order Date ki {len(bad)} values samajh nahi aayi, jaise: {bad[:3]}")
+    if not dates:
+        return None
+    mn = min(dates)
+    log(f"Order Date: {len(dates)} rows, sabse purani {mn:%d-%m-%Y}, sabse nayi {max(dates):%d-%m-%Y}")
+    return mn
+
+
+def plan_ranges(start: date, end: date) -> list[tuple[date, date]]:
+    start = min(start, end)
+    days = (end - start).days + 1
+    if days <= 9:
+        return [(start, end)]
+    half = (days + 1) // 2
+    return [(start, start + timedelta(days=half - 1)), (start + timedelta(days=half), end)]
+
+
+# ---------------------------------------------------------------- item wise purchase report
+IW_FROM = 'md-datepicker[ng-model="vm.report.fromDate"]'
+IW_TO = 'md-datepicker[ng-model="vm.report.toDate"]'
+IW_SHOW = 'button[ng-click="vm.getItemWiseReports()"]'
+
+
+def open_item_wise_report(page: Page) -> None:
+    log("Item Wise Purchases Report khol raha hu...")
+    page.goto(REPORTS_URL, wait_until="domcontentloaded", timeout=60_000)
+    search = page.locator("input[placeholder='Search Report']").first
+    search.wait_for(state="visible", timeout=40_000)
+    page.wait_for_timeout(3_000)
+    close_popups(page)
+    page.locator("input[placeholder='Search Report']").first.fill("item wise purchase")
+    page.wait_for_timeout(2_000)
+    # "Item Wise Purchase Report V2" nahi - Purchases wala (jispe aapka star hai)
+    card = first_visible(
+        page.get_by_text("Item Wise Purchases Report", exact=True),
+        page.get_by_text(re.compile(r"^\s*Item\s+Wise\s+Purchases\s+Report\s*$", re.I)),
+    )
+    if card is None:
+        snap(page, "no_itemwise_card")
+        raise RuntimeError("Reports list me 'Item Wise Purchases Report' card nahi mila")
+    card.click()
+    for _ in range(30):
+        page.wait_for_timeout(1_000)
+        if "item-wise-report/purchases" in page.url:
+            try:
+                page.locator(IW_FROM).first.wait_for(state="visible", timeout=3_000)
+                if page_ready(page):
+                    page.wait_for_timeout(2_000)
+                    log(f"Item Wise Purchases Report khul gaya: {page.url}")
+                    return
+            except PWTimeout:
+                pass
+    snap(page, "itemwise_not_opened")
+    raise RuntimeError(f"Item Wise Purchases Report nahi khula, abhi page: {page.url}")
+
+
+def set_item_dates(page: Page, start: date, end: date) -> None:
+    page.evaluate(
+        """([a, b]) => {
+            const el = document.querySelector('md-datepicker[ng-model="vm.report.fromDate"]');
+            const s = angular.element(el).scope();
+            s.$apply(() => {
+                s.vm.report.fromDate = new Date(a[0], a[1], a[2], 0, 0, 0);
+                s.vm.report.toDate = new Date(b[0], b[1], b[2], 0, 0, 0);
+            });
+        }""",
+        [[start.year, start.month - 1, start.day], [end.year, end.month - 1, end.day]],
+    )
+    page.wait_for_timeout(800)
+    f = page.locator(f"{IW_FROM} input.md-datepicker-input").first.input_value(timeout=5_000)
+    t = page.locator(f"{IW_TO} input.md-datepicker-input").first.input_value(timeout=5_000)
+    log(f"Item Wise dates: Created From={f!r} Till={t!r}")
+    if not (same_date(f, start) and same_date(t, end)):
+        snap(page, "itemwise_date_not_set")
+        raise RuntimeError(f"Item Wise date set nahi hui: {f!r} - {t!r}")
+
+
+def item_show_and_export(page: Page, start: date, end: date) -> Path | None:
+    close_popups(page)
+    ok, status = False, None
+    for attempt in range(1, 4):
+        try:
+            with page.expect_response(
+                lambda r: "/api/reports/itemWise" in r.url and "sendAll" not in r.url,
+                timeout=240_000,
+            ) as resp_info:
+                page.locator(IW_SHOW).first.click()
+                log(f"Item Wise Show Report (try {attempt}/3), data ka wait...")
+            status = resp_info.value.status
+        except PWTimeout:
+            status = "timeout"
+        log(f"Server ka jawab: {status}")
+        if status == 200:
+            ok = True
+            break
+        close_popups(page)
+        if attempt < 3:
+            page.wait_for_timeout(30_000)
+    if not ok:
+        snap(page, "itemwise_server_error")
+        raise RuntimeError(f"Item Wise report server se nahi aayi (last: {status})")
+    page.wait_for_timeout(3_000)
+
+    export = page.locator(EXPORT_BTN)
+    no_rec = page.get_by_text("No Records Found", exact=False)
+    for i in range(60):
+        if first_visible(export):
+            break
+        if i > 3 and first_visible(no_rec):
+            log(f"Item Wise {start:%d-%m} se {end:%d-%m}: No Records Found")
+            return None
+        page.wait_for_timeout(1_000)
+    btn = first_visible(export)
+    if btn is None:
+        snap(page, "itemwise_no_export")
+        raise RuntimeError("Item Wise report aayi par Export CSV button nahi dikha")
+
+    log("Item Wise Export CSV dabaya (bada data - kuch minute lag sakte hain)...")
+    dl = None
+    for attempt in range(1, 3):
+        try:
+            with page.expect_download(timeout=600_000) as dl_info:
+                btn.click()
+            dl = dl_info.value
+            break
+        except PWTimeout:
+            log(f"Item Wise export try {attempt}/2 me file nahi aayi")
+            close_popups(page)
+            btn = first_visible(page.locator(EXPORT_BTN)) or btn
+    if dl is None:
+        snap(page, "itemwise_no_download")
+        raise RuntimeError("Item Wise Export 2 baar dabaya par file download nahi hui")
+    ext = Path(dl.suggested_filename).suffix or ".xlsx"
+    out = OUT_DIR / f"item_wise_purchase_{start:%Y-%m-%d}_to_{end:%Y-%m-%d}{ext}"
+    dl.save_as(out)
+    log(f"Download ho gaya: {out} ({out.stat().st_size} bytes)")
+    return out
+
+
+# ---------------------------------------------------------------- email
+XLSX = ("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+MAX_MAIL_BYTES = 20 * 1024 * 1024  # Gmail limit 25 MB, thoda margin
+
+
+def email_files(files: list[Path], d: date, notes: list[str]) -> None:
     user = (os.getenv("SMTP_USER") or "").strip()
     pwd = (os.getenv("SMTP_PASSWORD") or "").replace(" ", "").strip()
     to = (os.getenv("MAIL_TO") or "").strip()
@@ -315,21 +519,32 @@ def email_file(path: Path, d: date) -> None:
     if missing:
         log(f"Email NAHI bheja - ye secrets nahi mile: {', '.join(missing)}")
         return
-    msg = EmailMessage()
-    msg["Subject"] = f"Stock Transfer Report - {d:%d %b %Y}"
-    msg["From"] = user
-    msg["To"] = to
-    msg.set_content(f"SupplyNote Stock Transfer Report ({d:%d-%m-%Y}) attached hai.")
-    if path.suffix.lower() == ".xlsx":
-        mt, st = "application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    else:
-        mt, st = "text", "csv"
-    msg.add_attachment(path.read_bytes(), maintype=mt, subtype=st, filename=path.name)
-    log(f"Email bhej raha hu {user} se {to} ko...")
+    files = [f for f in files if f]
+    big = [f for f in files if f.stat().st_size > MAX_MAIL_BYTES]
+    for f in big:
+        notes.append(f"{f.name} 20 MB se badi hai, mail me nahi aa sakti - GitHub Artifacts se download karo.")
+    files = [f for f in files if f not in big]
+    total = sum(f.stat().st_size for f in files)
+    batches = [files] if total <= MAX_MAIL_BYTES else [[f] for f in files]
+
     with smtplib.SMTP_SSL(os.getenv("SMTP_HOST", "smtp.gmail.com"), 465) as s:
         s.login(user, pwd)
-        s.send_message(msg)
-    log(f"Email bhej diya: {to}")
+        for i, batch in enumerate(batches or [[]], 1):
+            msg = EmailMessage()
+            part = f" ({i}/{len(batches)})" if len(batches) > 1 else ""
+            msg["Subject"] = f"SupplyNote Reports - {d:%d %b %Y}{part}"
+            msg["From"] = user
+            msg["To"] = to
+            body = [f"SupplyNote reports ({d:%d-%m-%Y}):", ""]
+            body += [f"- {f.name}" for f in batch]
+            if notes:
+                body += ["", *notes]
+            msg.set_content("\n".join(body))
+            for f in batch:
+                mt, st = XLSX if f.suffix.lower() == ".xlsx" else ("text", "csv")
+                msg.add_attachment(f.read_bytes(), maintype=mt, subtype=st, filename=f.name)
+            s.send_message(msg)
+            log(f"Email{part} bhej diya: {to} ({len(batch)} file)")
 
 
 # ---------------------------------------------------------------- main
@@ -361,9 +576,28 @@ def main() -> int:
             login(page, email, password)
             open_stock_transfer_report(page)
             set_dates(page, d)
-            out = show_and_export(page, d)
-            if out:
-                email_file(out, d)
+            st_file = show_and_export(page, d)
+            files, notes = [st_file], []
+
+            # ---- Item Wise Purchases Report: Order Date (min) se kal tak
+            start = min_order_date(st_file) if st_file else None
+            if start is None:
+                notes.append("Stock Transfer me Order Date nahi mili, isliye Item Wise report nahi nikali.")
+                log(notes[-1])
+            else:
+                ranges = plan_ranges(start, d)
+                days = (d - min(start, d)).days + 1
+                log(f"Item Wise range: {min(start, d):%d-%m-%Y} se {d:%d-%m-%Y} ({days} din) -> {len(ranges)} hissa")
+                open_item_wise_report(page)
+                for a, b in ranges:
+                    set_item_dates(page, a, b)
+                    f = item_show_and_export(page, a, b)
+                    if f:
+                        files.append(f)
+                    else:
+                        notes.append(f"Item Wise {a:%d-%m-%Y} se {b:%d-%m-%Y}: koi data nahi mila.")
+
+            email_files(files, d, notes)
             return 0
         except (PWTimeout, Exception) as e:
             log(f"ERROR: {e}")
