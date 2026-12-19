@@ -242,18 +242,31 @@ EXPORT_BTN = 'button[ng-click="vm.createCsv()"]'
 
 def show_and_export(page: Page, d: date) -> Path | None:
     close_popups(page)
-    try:
-        # Show Report -> server se /api/reports/stock-transfer ka jawab aane tak ruko
-        with page.expect_response(
-            lambda r: "/api/reports/stock-transfer" in r.url and r.request.method == "POST",
-            timeout=180_000,
-        ) as resp_info:
-            page.locator(SHOW_BTN).first.click()
-            log("Show Report click kiya, data ka wait (20-30 sec lagta hai)...")
-        log(f"Server ne data bheja (status {resp_info.value.status})")
-    except PWTimeout:
-        snap(page, "show_report_no_response")
-        raise RuntimeError("3 min me SupplyNote se report ka data nahi aaya")
+    # Show Report -> server se /api/reports/stock-transfer ka jawab aane tak ruko.
+    # SupplyNote kabhi 504 (server busy) deta hai -> 3 baar try.
+    ok = False
+    for attempt in range(1, 4):
+        try:
+            with page.expect_response(
+                lambda r: "/api/reports/stock-transfer" in r.url and r.request.method == "POST",
+                timeout=180_000,
+            ) as resp_info:
+                page.locator(SHOW_BTN).first.click()
+                log(f"Show Report click kiya (try {attempt}/3), data ka wait...")
+            status = resp_info.value.status
+        except PWTimeout:
+            status = "timeout"
+        log(f"Server ka jawab: {status}")
+        if status == 200:
+            ok = True
+            break
+        close_popups(page)
+        if attempt < 3:
+            log("Server busy/error - 30 sec baad dobara try...")
+            page.wait_for_timeout(30_000)
+    if not ok:
+        snap(page, "server_error")
+        raise RuntimeError(f"SupplyNote server ne 3 baar me report nahi di (last: {status})")
     page.wait_for_timeout(3_000)  # table render hone do
 
     export = page.locator(EXPORT_BTN)
@@ -272,13 +285,20 @@ def show_and_export(page: Page, d: date) -> Path | None:
     log("Report aa gayi, Export CSV dabaya (file banne me ~30 sec)...")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        with page.expect_download(timeout=240_000) as dl_info:
-            btn.click()
-    except PWTimeout:
+    dl = None
+    for attempt in range(1, 3):
+        try:
+            with page.expect_download(timeout=240_000) as dl_info:
+                btn.click()
+            dl = dl_info.value
+            break
+        except PWTimeout:
+            log(f"Export try {attempt}/2 me file nahi aayi")
+            close_popups(page)
+            btn = first_visible(page.locator(EXPORT_BTN)) or btn
+    if dl is None:
         snap(page, "export_no_download")
-        raise RuntimeError("Export CSV dabaya par 4 min me file download nahi hui")
-    dl = dl_info.value
+        raise RuntimeError("Export CSV 2 baar dabaya par file download nahi hui")
     ext = Path(dl.suggested_filename).suffix or ".xlsx"  # SupplyNote .xlsx deta hai
     out = OUT_DIR / f"stock_transfer_report_{d:%Y-%m-%d}{ext}"
     dl.save_as(out)
