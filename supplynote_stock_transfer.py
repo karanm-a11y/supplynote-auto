@@ -72,7 +72,8 @@ def login(page: Page, username: str, password: str) -> None:
     page.wait_for_timeout(5_000)  # React app ko load hone do
     log(f"Page: {page.url} | title: {page.title()!r}")
 
-    if page.get_by_role("button", name=re.compile("show report", re.I)).count():
+    if page.locator("input[type='password']").count() == 0 and "/signin" not in page.url \
+            and page.locator('md-datepicker').count():
         log("Pehle se logged in.")
         return
 
@@ -133,130 +134,133 @@ def login(page: Page, username: str, password: str) -> None:
 
 
 # ---------------------------------------------------------------- navigation
+# SupplyNote AngularJS (Angular Material) app hai. Asli elements:
+FROM_PICKER = 'md-datepicker[ng-model="vm.report.fromdateOfLog"]'
+TO_PICKER = 'md-datepicker[ng-model="vm.report.todateOfLog"]'
+SHOW_BTN = 'button[ng-click="vm.stockTransferReports()"]'
+
+
+def on_report_page(page: Page, timeout: int) -> bool:
+    try:
+        page.locator(FROM_PICKER).first.wait_for(state="visible", timeout=timeout)
+        return True
+    except PWTimeout:
+        return False
+
+
 def open_stock_transfer_report(page: Page) -> None:
-    # Seedha URL try karo; na chale to Reports -> search "stock" -> card click
     page.goto(REPORT_URL, wait_until="domcontentloaded", timeout=60_000)
-    try:
-        page.get_by_role("button", name=re.compile("show report", re.I)).wait_for(timeout=20_000)
+    if on_report_page(page, 15_000):
+        log("Stock Transfer Report khul gaya (direct URL).")
         return
-    except PWTimeout:
-        pass
-    log("Direct URL nahi chala, Reports page se ja raha hu...")
-    page.goto(REPORTS_URL, wait_until="networkidle")
-    page.get_by_text("Stock Transfer Report", exact=False).first.click()
-    page.get_by_role("button", name=re.compile("show report", re.I)).wait_for(timeout=30_000)
+
+    # Jaise aap karte ho: Reports -> search "stock transfer" -> card click
+    log("Reports list se Stock Transfer Report khol raha hu...")
+    if "/reports" not in page.url:
+        page.goto(REPORTS_URL, wait_until="domcontentloaded", timeout=60_000)
+    search = page.locator("input[placeholder='Search Report']").first
+    search.wait_for(state="visible", timeout=30_000)
+    search.fill("stock transfer")
+    page.wait_for_timeout(1_500)
+    card = page.get_by_text("Stock Transfer Report", exact=True)
+    if card.count() == 0:
+        card = page.get_by_text(re.compile(r"Stock\s+Transfer\s+Report", re.I))
+    card.first.click()
+    if not on_report_page(page, 30_000):
+        snap(page, "report_page_not_opened")
+        raise RuntimeError("Stock Transfer Report page nahi khula")
+    log(f"Stock Transfer Report khul gaya: {page.url}")
 
 
-# ---------------------------------------------------------------- date picker
-def date_input(page: Page, label: str):
-    by_label = page.get_by_label(label, exact=True)
-    if by_label.count():
-        return by_label.first
-    # Fallback: "From"/"To" text ke paas wala pehla input
-    return page.locator(
-        f"xpath=(//*[normalize-space(text())='{label}']/ancestor::*[.//input][1]//input)[1]"
+# ---------------------------------------------------------------- dates
+def picker_value(page: Page, picker: str) -> str:
+    return page.locator(f"{picker} input.md-datepicker-input").first.input_value()
+
+
+def same_date(text: str, d: date) -> bool:
+    nums = [int(x) for x in re.findall(r"\d+", text or "")]
+    return nums[:3] == [d.month, d.day, d.year] or nums[:3] == [d.day, d.month, d.year]
+
+
+def set_dates(page: Page, d: date) -> None:
+    page.wait_for_timeout(2_000)  # page ka data load hone do
+
+    # Tarika 1: Angular model me seedha date set karna (sabse pakka)
+    res = page.evaluate(
+        """([y, m, day]) => {
+            const el = document.querySelector('md-datepicker[ng-model="vm.report.fromdateOfLog"]');
+            if (!window.angular || !el) return 'no-angular';
+            const s = angular.element(el).scope();
+            if (!s || !s.vm || !s.vm.report) return 'no-scope';
+            s.$apply(() => {
+                s.vm.report.fromdateOfLog = new Date(y, m, day, 0, 0, 0);
+                s.vm.report.todateOfLog = new Date(y, m, day, 0, 0, 0);
+            });
+            return 'ok';
+        }""",
+        [d.year, d.month - 1, d.day],
     )
-
-
-def set_date(page: Page, label: str, d: date) -> None:
-    target = d.strftime("%m/%d/%Y")  # screen pe format 12/18/2026 hai
-    page.wait_for_timeout(2_000)
-
-    # SupplyNote pe date ek text + dropdown hai, normal <input> nahi bhi ho sakta.
-    # Agar page pe pehle se "From 12/18/2026" dikh raha hai to kuch badalna nahi.
-    body = page.inner_text("body")
-    if re.search(rf"\b{label}\b\s*{re.escape(target)}", body):
-        log(f"{label}: pehle se {target} (page text)")
+    page.wait_for_timeout(800)
+    f, t = picker_value(page, FROM_PICKER), picker_value(page, TO_PICKER)
+    log(f"Date set ({res}): From={f!r} To={t!r}")
+    if same_date(f, d) and same_date(t, d):
         return
 
-    box = date_input(page, label)
-    try:
-        box.wait_for(state="visible", timeout=8_000)
-    except PWTimeout:
-        snap(page, f"date_{label}")
-        shown = re.findall(rf"\b{label}\b\s*(\d{{1,2}}/\d{{1,2}}/\d{{4}})", body)
-        raise RuntimeError(
-            f"{label} date box nahi mila. Page pe dikh raha: {shown or 'kuch nahi'}, chahiye {target}"
-        )
-
-    if box.input_value() == target:
-        log(f"{label}: pehle se {target}")
-        return
-
-    # Tarika 1: seedha type karna (MUI keyboard date picker)
-    if box.get_attribute("readonly") is None:
+    # Tarika 2: box me type karna
+    target = d.strftime("%m/%d/%Y")
+    for picker in (FROM_PICKER, TO_PICKER):
+        box = page.locator(f"{picker} input.md-datepicker-input").first
         box.click()
         box.press("Control+A")
-        box.type(target.replace("/", ""), delay=40)  # kuch pickers "/" khud lagate hain
-        if box.input_value() != target:
-            box.press("Control+A")
-            box.type(target, delay=40)
+        box.type(target, delay=50)
         box.press("Tab")
         page.keyboard.press("Escape")
-        if box.input_value() == target:
-            log(f"{label}: {target} (typed)")
-            return
-
-    # Tarika 2: calendar popup se date click karna
-    log(f"{label}: calendar se select kar raha hu...")
-    box.click()
-    popup = page.locator(
-        ".MuiPickersPopper-root, .MuiPopover-paper, .MuiDialog-paper, [role='dialog']"
-    ).last
-    popup.wait_for(state="visible", timeout=10_000)
-
-    month_title = d.strftime("%B %Y")  # e.g. "December 2026"
-    for _ in range(12):
-        if popup.get_by_text(month_title, exact=False).count():
-            break
-        prev = popup.locator(
-            "button[aria-label*='previous' i], button[title*='previous' i]"
-        ).first
-        prev.click()
-        page.wait_for_timeout(300)
-
-    day_btn = popup.locator(
-        "button:not([disabled]):not([class*='Outside']):not([class*='hidden'])"
-    ).filter(has_text=re.compile(rf"^\s*{d.day}\s*$")).first
-    day_btn.click()
-
-    ok = popup.get_by_role("button", name=re.compile(r"^(ok|apply|done)$", re.I))
-    if ok.count():
-        ok.first.click()
-    page.wait_for_timeout(500)
-
-    got = box.input_value()
-    if got != target:
-        raise RuntimeError(f"{label} date set nahi hui: chahiye {target}, mila {got!r}")
-    log(f"{label}: {target} (calendar)")
+    page.wait_for_timeout(800)
+    f, t = picker_value(page, FROM_PICKER), picker_value(page, TO_PICKER)
+    log(f"Date typed: From={f!r} To={t!r}")
+    if not (same_date(f, d) and same_date(t, d)):
+        snap(page, "date_not_set")
+        raise RuntimeError(f"Date set nahi hui: From={f!r} To={t!r}, chahiye {target}")
 
 
 # ---------------------------------------------------------------- show + export
 def show_and_export(page: Page, d: date) -> Path | None:
-    page.get_by_role("button", name=re.compile("show report", re.I)).click()
+    page.locator(SHOW_BTN).first.click()
     log("Show Report click kiya, data ka wait...")
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(3_000)
-
-    if page.get_by_text("No Records Found", exact=False).is_visible():
-        log(f"{d}: No Records Found — download karne ko kuch nahi hai.")
-        return None
 
     export = page.get_by_role("button", name=re.compile("export", re.I))
-    if export.count() == 0:
-        export = page.get_by_text(re.compile(r"export", re.I))
-    export = export.first
-    export.wait_for(state="visible", timeout=30_000)
+    no_rec = page.get_by_text("No Records Found", exact=False)
+    for _ in range(90):  # max ~90 sec
+        if first_visible(export):
+            break
+        if first_visible(no_rec):
+            log(f"{d}: No Records Found - download karne ko kuch nahi hai.")
+            return None
+        page.wait_for_timeout(1_000)
+    btn = first_visible(export, page.get_by_text(re.compile(r"export", re.I)))
+    if btn is None:
+        snap(page, "no_export_button")
+        raise RuntimeError("Report aaya par Export button nahi mila")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / f"stock_transfer_report_{d:%Y-%m-%d}.csv"
-
-    with page.expect_download(timeout=120_000) as dl_info:
-        btn_text = (export.inner_text() or "").lower()
-        export.click()
-        if "csv" not in btn_text:  # Export ek menu kholta hai -> "CSV" option
-            csv_opt = page.get_by_text(re.compile(r"^\s*(export\s*(as\s*)?)?csv\s*$", re.I))
-            csv_opt.first.click(timeout=10_000)
+    btn_text = (btn.inner_text() or "").lower()
+    log(f"Export button: {btn_text.strip()!r}")
+    try:
+        with page.expect_download(timeout=120_000) as dl_info:
+            btn.click()
+            if "csv" not in btn_text:  # Export ek menu kholta hai -> "CSV" option
+                page.wait_for_timeout(1_000)
+                opt = first_visible(
+                    page.get_by_role("menuitem", name=re.compile("csv", re.I)),
+                    page.get_by_role("button", name=re.compile("csv", re.I)),
+                    page.get_by_text(re.compile(r"csv", re.I)),
+                )
+                if opt:
+                    opt.click()
+    except PWTimeout:
+        snap(page, "export_no_download")
+        raise RuntimeError("Export click kiya par file download nahi hui")
     dl_info.value.save_as(out)
     log(f"Download ho gaya: {out} ({out.stat().st_size} bytes)")
     return out
@@ -307,8 +311,7 @@ def main() -> int:
         try:
             login(page, email, password)
             open_stock_transfer_report(page)
-            set_date(page, "From", d)
-            set_date(page, "To", d)
+            set_dates(page, d)
             out = show_and_export(page, d)
             if out:
                 email_file(out, d)
