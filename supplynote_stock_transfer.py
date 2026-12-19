@@ -160,8 +160,24 @@ def date_input(page: Page, label: str):
 
 def set_date(page: Page, label: str, d: date) -> None:
     target = d.strftime("%m/%d/%Y")  # screen pe format 12/18/2026 hai
+    page.wait_for_timeout(2_000)
+
+    # SupplyNote pe date ek text + dropdown hai, normal <input> nahi bhi ho sakta.
+    # Agar page pe pehle se "From 12/18/2026" dikh raha hai to kuch badalna nahi.
+    body = page.inner_text("body")
+    if re.search(rf"\b{label}\b\s*{re.escape(target)}", body):
+        log(f"{label}: pehle se {target} (page text)")
+        return
+
     box = date_input(page, label)
-    box.wait_for(state="visible", timeout=20_000)
+    try:
+        box.wait_for(state="visible", timeout=8_000)
+    except PWTimeout:
+        snap(page, f"date_{label}")
+        shown = re.findall(rf"\b{label}\b\s*(\d{{1,2}}/\d{{1,2}}/\d{{4}})", body)
+        raise RuntimeError(
+            f"{label} date box nahi mila. Page pe dikh raha: {shown or 'kuch nahi'}, chahiye {target}"
+        )
 
     if box.input_value() == target:
         log(f"{label}: pehle se {target}")
