@@ -272,7 +272,6 @@ def show_and_export(page: Page, d: date) -> Path | None:
     log("Report aa gayi, Export CSV dabaya (file banne me ~30 sec)...")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUT_DIR / f"stock_transfer_report_{d:%Y-%m-%d}.csv"
     try:
         with page.expect_download(timeout=240_000) as dl_info:
             btn.click()
@@ -280,6 +279,8 @@ def show_and_export(page: Page, d: date) -> Path | None:
         snap(page, "export_no_download")
         raise RuntimeError("Export CSV dabaya par 4 min me file download nahi hui")
     dl = dl_info.value
+    ext = Path(dl.suggested_filename).suffix or ".xlsx"  # SupplyNote .xlsx deta hai
+    out = OUT_DIR / f"stock_transfer_report_{d:%Y-%m-%d}{ext}"
     dl.save_as(out)
     log(f"Download ho gaya: {out} ({out.stat().st_size} bytes, SupplyNote naam: {dl.suggested_filename})")
     return out
@@ -287,15 +288,24 @@ def show_and_export(page: Page, d: date) -> Path | None:
 
 # ---------------------------------------------------------------- optional email
 def email_file(path: Path, d: date) -> None:
-    user, pwd, to = os.getenv("SMTP_USER"), os.getenv("SMTP_PASSWORD"), os.getenv("MAIL_TO")
-    if not (user and pwd and to):
+    user = (os.getenv("SMTP_USER") or "").strip()
+    pwd = (os.getenv("SMTP_PASSWORD") or "").replace(" ", "").strip()
+    to = (os.getenv("MAIL_TO") or "").strip()
+    missing = [n for n, v in (("SMTP_USER", user), ("SMTP_PASSWORD", pwd), ("MAIL_TO", to)) if not v]
+    if missing:
+        log(f"Email NAHI bheja - ye secrets nahi mile: {', '.join(missing)}")
         return
     msg = EmailMessage()
     msg["Subject"] = f"Stock Transfer Report - {d:%d %b %Y}"
     msg["From"] = user
     msg["To"] = to
     msg.set_content(f"SupplyNote Stock Transfer Report ({d:%d-%m-%Y}) attached hai.")
-    msg.add_attachment(path.read_bytes(), maintype="text", subtype="csv", filename=path.name)
+    if path.suffix.lower() == ".xlsx":
+        mt, st = "application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        mt, st = "text", "csv"
+    msg.add_attachment(path.read_bytes(), maintype=mt, subtype=st, filename=path.name)
+    log(f"Email bhej raha hu {user} se {to} ko...")
     with smtplib.SMTP_SSL(os.getenv("SMTP_HOST", "smtp.gmail.com"), 465) as s:
         s.login(user, pwd)
         s.send_message(msg)
