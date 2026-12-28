@@ -2,31 +2,61 @@ name: SupplyNote Stock Transfer Report
 
 on:
   schedule:
-    - cron: "0 3 * * *"
-  workflow_dispatch:
+    # GitHub UTC time leta hai (IST = UTC + 5:30)
+    - cron: "0 3 * * *"   # 8:30 subah IST - roz ka run
+    - cron: "0 6 * * *"   # 11:30 IST - sirf tab chalega jab aaj ka run safal nahi hua
+  workflow_dispatch:      # "Run workflow" button se haath se bhi chala sakte ho
     inputs:
       report_date:
         description: "Date YYYY-MM-DD (khali chhodo = kal)"
         required: false
         default: ""
 
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: supplynote-report   # ek time pe ek hi run
+  cancel-in-progress: false
+
 jobs:
   download:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
+      - name: Aaj ka report pehle hi ban chuka hai?
+        id: check
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          today=$(TZ=Asia/Kolkata date +%F)
+          n=$(gh run list -R "${{ github.repository }}" --workflow stock_transfer_report.yml \
+                --event schedule --status success --limit 30 --json createdAt \
+                -q "[.[] | select((.createdAt | fromdateiso8601 + 19800 | strftime(\"%Y-%m-%d\")) == \"$today\")] | length")
+          echo "Aaj ($today) ke safal runs: $n"
+          if [ "${n:-0}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Aaj ka report pehle hi mail ho chuka hai - ye run kuch nahi karega."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.check.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.check.outputs.skip != 'true'
         with:
           python-version: "3.12"
 
       - name: Install dependencies
+        if: steps.check.outputs.skip != 'true'
         run: |
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
 
       - name: Download Stock Transfer Report
+        if: steps.check.outputs.skip != 'true'
         env:
           SUPPLYNOTE_EMAIL: ${{ secrets.SUPPLYNOTE_EMAIL }}
           SUPPLYNOTE_PASSWORD: ${{ secrets.SUPPLYNOTE_PASSWORD }}
@@ -36,17 +66,17 @@ jobs:
           MAIL_TO: ${{ secrets.MAIL_TO }}
         run: python supplynote_stock_transfer.py
 
-      - name: Upload CSV
-        if: always()
+      - name: Upload reports
+        if: always() && steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: stock-transfer-report-${{ github.run_number }}
+          name: supplynote-reports-${{ github.run_number }}
           path: downloads/
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Upload debug screenshot
-        if: failure()
+      - name: Upload debug screenshot (sirf fail hone pe)
+        if: failure() && steps.check.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: debug-${{ github.run_number }}
