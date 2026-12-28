@@ -444,7 +444,7 @@ def set_item_dates(page: Page, start: date, end: date) -> None:
         raise RuntimeError(f"Item Wise date set nahi hui: {f!r} - {t!r}")
 
 
-def item_show_and_export(page: Page, start: date, end: date) -> Path | None:
+def item_show_and_export(page: Page, start: date, end: date, out_dir: Path = OUT_DIR) -> Path | None:
     close_popups(page)
     ok, status = False, None
     for attempt in range(1, 4):
@@ -488,7 +488,7 @@ def item_show_and_export(page: Page, start: date, end: date) -> Path | None:
     dl = None
     for attempt in range(1, 3):
         try:
-            with page.expect_download(timeout=600_000) as dl_info:
+            with page.expect_download(timeout=300_000) as dl_info:
                 btn.click()
             dl = dl_info.value
             break
@@ -500,10 +500,82 @@ def item_show_and_export(page: Page, start: date, end: date) -> Path | None:
         snap(page, "itemwise_no_download")
         raise RuntimeError("Item Wise Export 2 baar dabaya par file download nahi hui")
     ext = Path(dl.suggested_filename).suffix or ".xlsx"
-    out = OUT_DIR / f"item_wise_purchase_{start:%Y-%m-%d}_to_{end:%Y-%m-%d}{ext}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"item_wise_purchase_{start:%Y-%m-%d}_to_{end:%Y-%m-%d}{ext}"
     dl.save_as(out)
     log(f"Download ho gaya: {out} ({out.stat().st_size} bytes)")
     return out
+
+
+# ---------------------------------------------------------------- day-wise + merge
+PARTS_DIR = Path("parts")  # ek-ek din ki files (mail/artifact me nahi jaati)
+TOTAL_RE = re.compile(r"^\s*(grand\s*)?total\s*:?\s*$", re.I)
+
+
+def _header_index(rows: list) -> int:
+    for i, row in enumerate(rows[:30]):
+        if sum(1 for v in row if v not in (None, "")) >= 5:
+            return i
+    return 0
+
+
+def merge_xlsx(parts: list[Path], out: Path) -> Path:
+    """Ek-ek din ki Item Wise Excel files ko ek file me jodo (header ek baar)."""
+    from openpyxl import Workbook, load_workbook
+
+    wb_out = Workbook(write_only=True)
+    ws_out = wb_out.create_sheet("Item Wise Purchase")
+    rows_written = 0
+    for i, part in enumerate(parts):
+        wb = load_workbook(part, read_only=True, data_only=True)
+        rows = [list(r) for r in wb.active.iter_rows(values_only=True)]
+        wb.close()
+        h = _header_index(rows)
+        keep = rows if i == 0 else rows[h + 1:]
+        for r_i, row in enumerate(keep):
+            is_data = (i > 0) or (r_i > h)
+            if is_data and any(isinstance(v, str) and TOTAL_RE.match(v) for v in row[:4]):
+                continue  # din-wise "Total" line jode hue file me galat hogi
+            if is_data and not any(v not in (None, "") for v in row):
+                continue
+            ws_out.append(row)
+            rows_written += is_data
+    wb_out.save(out)
+    log(f"Jodi hui file: {out.name} ({rows_written} rows, {len(parts)} din)")
+    return out
+
+
+def item_wise_by_days(page: Page, ranges: list[tuple[date, date]], notes: list[str]) -> list[Path]:
+    """Har din ka export alag (bada export atakta hai), phir har range ki 1 file."""
+    PARTS_DIR.mkdir(exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    results = []
+    for a, b in ranges:
+        day_files = []
+        day = a
+        while day <= b:
+            f = None
+            for attempt in range(1, 3):
+                try:
+                    set_item_dates(page, day, day)
+                    f = item_show_and_export(page, day, day, out_dir=PARTS_DIR)
+                    break
+                except Exception as e:
+                    log(f"Item Wise {day:%d-%m} try {attempt}/2 fail: {e}")
+                    if attempt == 2:
+                        raise
+                    open_item_wise_report(page)  # page dobara khol ke try
+            if f:
+                day_files.append(f)
+            else:
+                log(f"Item Wise {day:%d-%m}: koi data nahi")
+            day += timedelta(days=1)
+        if not day_files:
+            notes.append(f"Item Wise {a:%d-%m-%Y} se {b:%d-%m-%Y}: koi data nahi mila.")
+            continue
+        out = OUT_DIR / f"item_wise_purchase_{a:%Y-%m-%d}_to_{b:%Y-%m-%d}.xlsx"
+        results.append(merge_xlsx(day_files, out))
+    return results
 
 
 # ---------------------------------------------------------------- email
@@ -532,7 +604,8 @@ def email_files(files: list[Path], d: date, notes: list[str]) -> None:
         for i, batch in enumerate(batches or [[]], 1):
             msg = EmailMessage()
             part = f" ({i}/{len(batches)})" if len(batches) > 1 else ""
-            msg["Subject"] = f"SupplyNote Reports - {d:%d %b %Y}{part}"
+            tag = "[ADHURA] " if any(n.startswith("ADHURA") for n in notes) else ""
+            msg["Subject"] = f"{tag}SupplyNote Reports - {d:%d %b %Y}{part}"
             msg["From"] = user
             msg["To"] = to
             body = [f"SupplyNote reports ({d:%d-%m-%Y}):", ""]
@@ -580,24 +653,27 @@ def main() -> int:
             files, notes = [st_file], []
 
             # ---- Item Wise Purchases Report: Order Date (min) se kal tak
-            start = min_order_date(st_file) if st_file else None
-            if start is None:
-                notes.append("Stock Transfer me Order Date nahi mili, isliye Item Wise report nahi nikali.")
-                log(notes[-1])
-            else:
-                ranges = plan_ranges(start, d)
-                days = (d - min(start, d)).days + 1
-                log(f"Item Wise range: {min(start, d):%d-%m-%Y} se {d:%d-%m-%Y} ({days} din) -> {len(ranges)} hissa")
-                open_item_wise_report(page)
-                for a, b in ranges:
-                    set_item_dates(page, a, b)
-                    f = item_show_and_export(page, a, b)
-                    if f:
-                        files.append(f)
-                    else:
-                        notes.append(f"Item Wise {a:%d-%m-%Y} se {b:%d-%m-%Y}: koi data nahi mila.")
+            item_error = None
+            try:
+                start = min_order_date(st_file) if st_file else None
+                if start is None:
+                    notes.append("Stock Transfer me Order Date nahi mili, isliye Item Wise report nahi nikali.")
+                    log(notes[-1])
+                else:
+                    ranges = plan_ranges(start, d)
+                    days = (d - min(start, d)).days + 1
+                    log(f"Item Wise range: {min(start, d):%d-%m-%Y} se {d:%d-%m-%Y} ({days} din) -> {len(ranges)} file")
+                    open_item_wise_report(page)
+                    files += item_wise_by_days(page, ranges, notes)
+            except Exception as e:  # Stock Transfer to phir bhi mail ho
+                item_error = e
+                log(f"ERROR (Item Wise): {e}")
+                snap(page, "itemwise_failure")
+                notes.append(f"ADHURA: Item Wise report nahi ban payi ({e}). 11:30 wala run dobara try karega.")
 
             email_files(files, d, notes)
+            if item_error:
+                raise item_error  # run ❌ dikhe, taaki 11:30 wala run dobara try kare
             return 0
         except (PWTimeout, Exception) as e:
             log(f"ERROR: {e}")
